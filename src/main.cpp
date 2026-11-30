@@ -15,6 +15,7 @@
 #include <netinet/tcp.h>
 #include <string>
 #include <string_view>
+#include <sys/socket.h>
 #include <unordered_map>
 #include <vector>
 
@@ -29,11 +30,16 @@ constexpr uint32_t    kDefaultTunnelMark = 0x10;
 constexpr uint16_t    kDefaultQueueNum   = 200;
 constexpr std::size_t kNfqCopyBufSize    = 4096;
 constexpr int         kNfqRecvBufSize    = 65536;
+constexpr int64_t     kNftAddCooldownSec = 300;
 
 volatile std::sig_atomic_t g_running = 1;
+int g_nfq_fd = -1;
 
 void handle_signal(int) {
     g_running = 0;
+    if (g_nfq_fd >= 0) {
+        shutdown(g_nfq_fd, SHUT_RDWR);
+    }
 }
 
 int64_t monotonic_sec() {
@@ -160,11 +166,58 @@ private:
     std::unordered_map<FlowKey6, FlowState6, FlowKey6Hash> flows_;
 };
 
+class NftSetUpdater {
+public:
+    bool add_ipv4(uint32_t net_order_ip, int64_t now_sec, bool verbose) {
+        prune_expired(now_sec);
+
+        auto it = added_at_.find(net_order_ip);
+        if (it != added_at_.end() && (now_sec - it->second) < kNftAddCooldownSec) {
+            return true;
+        }
+
+        char ip_str[INET_ADDRSTRLEN] = {0};
+        struct in_addr addr {};
+        addr.s_addr = net_order_ip;
+        if (inet_ntop(AF_INET, &addr, ip_str, sizeof(ip_str)) == nullptr) {
+            return false;
+        }
+
+        const std::string cmd =
+            "nft add element inet sni_router tunnel_ips { " + std::string(ip_str) + " } >/dev/null 2>&1";
+        const int rc = std::system(cmd.c_str());
+        if (rc == 0) {
+            added_at_[net_order_ip] = now_sec;
+            return true;
+        }
+
+        if (verbose) {
+            std::cerr << "[WARN] failed to add " << ip_str << " to tunnel_ips (rc=" << rc << ")\n";
+            std::cerr.flush();
+        }
+        return false;
+    }
+
+    void prune_expired(int64_t now_sec) {
+        for (auto it = added_at_.begin(); it != added_at_.end(); ) {
+            if (now_sec - it->second >= kNftAddCooldownSec) {
+                it = added_at_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+private:
+    std::unordered_map<uint32_t, int64_t> added_at_;
+};
+
 struct AppContext {
     const Config*        cfg        = nullptr;
     const DomainMatcher* matcher    = nullptr;
     FlowAssembler*       assembler4 = nullptr;
     FlowAssembler6*      assembler6 = nullptr;
+    NftSetUpdater*       nft_set    = nullptr;
     std::string*         scratch    = nullptr;
 };
 
@@ -288,6 +341,9 @@ int packet_cb(struct nfq_q_handle* qh, struct nfgenmsg*, struct nfq_data* nfa, v
                 : ctx->matcher->match(host);
             ctx->assembler4->erase(key);
             if (matched) {
+                if (ctx->nft_set) {
+                    ctx->nft_set->add_ipv4(iph->daddr, now, ctx->cfg->verbose);
+                }
                 if (ctx->cfg->verbose) {
                     char dst_str[INET_ADDRSTRLEN] = {0};
                     struct in_addr addr4 {};
@@ -296,6 +352,7 @@ int packet_cb(struct nfq_q_handle* qh, struct nfgenmsg*, struct nfq_data* nfa, v
                     std::cout << "[MATCH] v4 dst=" << dst_str
                               << " host=" << host
                               << " mark=0x" << std::hex << ctx->cfg->tunnel_mark << std::dec << "\n";
+                    std::cout.flush();
                 }
                 return nfq_set_verdict2(qh, id, NF_ACCEPT, ctx->cfg->tunnel_mark, 0, nullptr);
             }
@@ -363,6 +420,7 @@ int packet_cb(struct nfq_q_handle* qh, struct nfgenmsg*, struct nfq_data* nfa, v
                     std::cout << "[MATCH] v6 dst=" << dst_str
                               << " host=" << host
                               << " mark=0x" << std::hex << ctx->cfg->tunnel_mark << std::dec << "\n";
+                    std::cout.flush();
                 }
                 return nfq_set_verdict2(qh, id, NF_ACCEPT, ctx->cfg->tunnel_mark, 0, nullptr);
             }
@@ -395,11 +453,13 @@ int main(int argc, char* argv[]) {
 
     FlowAssembler assembler4;
     FlowAssembler6 assembler6;
+    NftSetUpdater nft_set;
 
     if (cfg.verbose) {
         std::cout << "Loaded " << matcher.size() << " domains from " << cfg.hostlist_path
                   << ", queue=" << cfg.queue_num
                   << ", mark=0x" << std::hex << cfg.tunnel_mark << std::dec << "\n";
+        std::cout.flush();
     }
 
     std::signal(SIGINT, handle_signal);
@@ -432,7 +492,7 @@ int main(int argc, char* argv[]) {
 
     std::string norm_scratch;
     norm_scratch.reserve(256);
-    AppContext ctx{&cfg, &matcher, &assembler4, &assembler6, &norm_scratch};
+    AppContext ctx{&cfg, &matcher, &assembler4, &assembler6, &nft_set, &norm_scratch};
 
     struct nfq_q_handle* qh = nfq_create_queue(h, cfg.queue_num, &packet_cb, &ctx);
     if (!qh) {
@@ -449,6 +509,7 @@ int main(int argc, char* argv[]) {
     }
 
     const int fd = nfq_fd(h);
+    g_nfq_fd = fd;
     nfnl_rcvbufsiz(nfq_nfnlh(h), kNfqRecvBufSize);
 
     int64_t last_prune = monotonic_sec();
@@ -456,11 +517,16 @@ int main(int argc, char* argv[]) {
 
     while (g_running) {
         const ssize_t rv = recv(fd, buf.data(), buf.size(), 0);
+        if (!g_running) {
+            break;
+        }
         if (rv < 0) {
             if (errno == EINTR) {
                 continue;
             }
-            std::cerr << "recv() error: " << std::strerror(errno) << "\n";
+            if (cfg.verbose) {
+                std::cerr << "recv() error: " << std::strerror(errno) << "\n";
+            }
             break;
         }
         if (rv > 0) {
@@ -471,11 +537,14 @@ int main(int argc, char* argv[]) {
         if (now - last_prune >= 2) {
             assembler4.prune_expired(now);
             assembler6.prune_expired(now);
+            nft_set.prune_expired(now);
             last_prune = now;
         }
     }
 
+    g_nfq_fd = -1;
     nfq_destroy_queue(qh);
     nfq_close(h);
     return 0;
 }
+
