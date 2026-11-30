@@ -28,8 +28,8 @@ namespace {
 
 constexpr uint32_t    kDefaultTunnelMark = 0x10;
 constexpr uint16_t    kDefaultQueueNum   = 200;
-constexpr std::size_t kNfqCopyBufSize    = 4096;
-constexpr int         kNfqRecvBufSize    = 65536;
+constexpr std::size_t kNfqCopyBufSize    = 65535;
+constexpr int         kNfqRecvBufSize    = 131072;
 constexpr int64_t     kNftAddCooldownSec = 300;
 
 volatile std::sig_atomic_t g_running = 1;
@@ -340,6 +340,16 @@ int packet_cb(struct nfq_q_handle* qh, struct nfgenmsg*, struct nfq_data* nfa, v
                 ? ctx->matcher->match(host, *ctx->scratch)
                 : ctx->matcher->match(host);
             ctx->assembler4->erase(key);
+            if (ctx->cfg->verbose) {
+                char dst_str[INET_ADDRSTRLEN] = {0};
+                struct in_addr addr4 {};
+                addr4.s_addr = iph->daddr;
+                inet_ntop(AF_INET, &addr4, dst_str, sizeof(dst_str));
+                std::cout << "[HOST] v4 dst=" << dst_str
+                          << " host=" << host
+                          << " matched=" << (matched ? "yes" : "no") << "\n";
+                std::cout.flush();
+            }
             if (matched) {
                 if (ctx->nft_set) {
                     ctx->nft_set->add_ipv4(iph->daddr, now, ctx->cfg->verbose);
@@ -513,7 +523,7 @@ int main(int argc, char* argv[]) {
     nfnl_rcvbufsiz(nfq_nfnlh(h), kNfqRecvBufSize);
 
     int64_t last_prune = monotonic_sec();
-    std::vector<char> buf(kNfqCopyBufSize + 2048);
+    std::vector<char> buf(kNfqRecvBufSize);
 
     while (g_running) {
         const ssize_t rv = recv(fd, buf.data(), buf.size(), 0);
@@ -547,4 +557,3 @@ int main(int argc, char* argv[]) {
     nfq_close(h);
     return 0;
 }
-
