@@ -1,5 +1,6 @@
 #include "domain_matcher.hpp"
 #include "flow_assembler.hpp"
+#include "flow_assembler6.hpp"
 #include "l7_parser.hpp"
 
 #include <arpa/inet.h>
@@ -52,127 +53,19 @@ int64_t monotonic_sec() {
 
 struct Config {
     std::string hostlist_path;
-    uint16_t    queue_num   = kDefaultQueueNum;
-    uint32_t    tunnel_mark = kDefaultTunnelMark;
-    bool        verbose     = false;
-};
-
-struct Ipv6AddrKey {
-    uint8_t bytes[16];
-
-    bool operator==(const Ipv6AddrKey& other) const noexcept {
-        return std::memcmp(bytes, other.bytes, sizeof(bytes)) == 0;
-    }
-};
-
-struct Ipv6AddrKeyHash {
-    std::size_t operator()(const Ipv6AddrKey& k) const noexcept {
-        uint64_t h1 = 0;
-        uint64_t h2 = 0;
-        std::memcpy(&h1, k.bytes, sizeof(h1));
-        std::memcpy(&h2, k.bytes + 8, sizeof(h2));
-        h1 ^= h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2);
-        return static_cast<std::size_t>(h1);
-    }
-};
-
-struct FlowKey6 {
-    Ipv6AddrKey src;
-    Ipv6AddrKey dst;
-    uint16_t    src_port = 0;
-    uint16_t    dst_port = 0;
-
-    bool operator==(const FlowKey6& other) const noexcept {
-        return src_port == other.src_port &&
-               dst_port == other.dst_port &&
-               src == other.src &&
-               dst == other.dst;
-    }
-};
-
-struct FlowKey6Hash {
-    std::size_t operator()(const FlowKey6& k) const noexcept {
-        const std::size_t hs = Ipv6AddrKeyHash{}(k.src);
-        const std::size_t hd = Ipv6AddrKeyHash{}(k.dst);
-        const uint64_t ports = (static_cast<uint64_t>(k.src_port) << 16) | k.dst_port;
-        uint64_t seed = hs ^ (hd + 0x9e3779b97f4a7c15ULL + (hs << 6) + (hs >> 2));
-        seed ^= ports + 0x9e3779b97f4a7c15ULL + (seed << 6) + (seed >> 2);
-        return static_cast<std::size_t>(seed);
-    }
-};
-
-struct FlowState6 {
-    bool                 has_base_seq = false;
-    uint32_t             base_seq     = 0;
-    std::vector<uint8_t> buffer;
-    int64_t              last_seen    = 0;
-};
-
-class FlowAssembler6 {
-public:
-    static constexpr std::size_t kDefaultMaxBufferBytes = FlowAssembler::kDefaultMaxBufferBytes;
-    static constexpr int64_t     kIdleTimeoutSec        = 30;
-
-    const std::vector<uint8_t>& push_segment(const FlowKey6& key,
-                                             uint32_t seq,
-                                             const uint8_t* payload,
-                                             std::size_t payload_len,
-                                             int64_t now) {
-        auto& st = flows_[key];
-        st.last_seen = now;
-
-        if (!st.has_base_seq) {
-            st.has_base_seq = true;
-            st.base_seq = seq;
-        }
-
-        const uint32_t rel_offset = seq - st.base_seq;
-        if (payload == nullptr || payload_len == 0 || rel_offset > kDefaultMaxBufferBytes) {
-            return st.buffer;
-        }
-
-        const std::size_t off = static_cast<std::size_t>(rel_offset);
-        const std::size_t allowed = std::min(payload_len, kDefaultMaxBufferBytes - off);
-        if (allowed == 0) {
-            return st.buffer;
-        }
-
-        if (st.buffer.size() < off + allowed) {
-            st.buffer.resize(off + allowed, 0);
-        }
-        std::memcpy(st.buffer.data() + off, payload, allowed);
-
-        if (flows_.size() > 4096) {
-            flows_.erase(flows_.begin());
-        }
-        return st.buffer;
-    }
-
-    void erase(const FlowKey6& key) {
-        flows_.erase(key);
-    }
-
-    void prune_expired(int64_t now) {
-        for (auto it = flows_.begin(); it != flows_.end(); ) {
-            if (now - it->second.last_seen >= kIdleTimeoutSec) {
-                it = flows_.erase(it);
-            } else {
-                ++it;
-            }
-        }
-    }
-
-private:
-    std::unordered_map<FlowKey6, FlowState6, FlowKey6Hash> flows_;
+    uint16_t    queue_num    = kDefaultQueueNum;
+    uint32_t    tunnel_mark  = kDefaultTunnelMark;
+    bool        drop_matched = false;
+    bool        verbose      = false;
 };
 
 class NftSetUpdater {
 public:
     bool add_ipv4(uint32_t net_order_ip, int64_t now_sec, bool verbose) {
-        prune_expired(now_sec);
+        prune_expired_v4(now_sec);
 
-        auto it = added_at_.find(net_order_ip);
-        if (it != added_at_.end() && (now_sec - it->second) < kNftAddCooldownSec) {
+        auto it = added_v4_.find(net_order_ip);
+        if (it != added_v4_.end() && (now_sec - it->second) < kNftAddCooldownSec) {
             return true;
         }
 
@@ -187,7 +80,38 @@ public:
             "nft add element inet sni_router tunnel_ips { " + std::string(ip_str) + " } >/dev/null 2>&1";
         const int rc = std::system(cmd.c_str());
         if (rc == 0) {
-            added_at_[net_order_ip] = now_sec;
+            added_v4_[net_order_ip] = now_sec;
+            return true;
+        }
+
+        if (verbose) {
+            std::cerr << "[WARN] failed to add " << ip_str << " to tunnel_ips (rc=" << rc << ")\n";
+            std::cerr.flush();
+        }
+        return false;
+    }
+
+    bool add_ipv6(const uint8_t raw_ip[16], int64_t now_sec, bool verbose) {
+        prune_expired_v6(now_sec);
+
+        Ipv6AddrKey key{};
+        std::memcpy(key.bytes, raw_ip, sizeof(key.bytes));
+
+        auto it = added_v6_.find(key);
+        if (it != added_v6_.end() && (now_sec - it->second) < kNftAddCooldownSec) {
+            return true;
+        }
+
+        char ip_str[INET6_ADDRSTRLEN] = {0};
+        if (inet_ntop(AF_INET6, key.bytes, ip_str, sizeof(ip_str)) == nullptr) {
+            return false;
+        }
+
+        const std::string cmd =
+            "nft add element inet sni_router tunnel_ips { " + std::string(ip_str) + " } >/dev/null 2>&1";
+        const int rc = std::system(cmd.c_str());
+        if (rc == 0) {
+            added_v6_[key] = now_sec;
             return true;
         }
 
@@ -199,17 +123,33 @@ public:
     }
 
     void prune_expired(int64_t now_sec) {
-        for (auto it = added_at_.begin(); it != added_at_.end(); ) {
+        prune_expired_v4(now_sec);
+        prune_expired_v6(now_sec);
+    }
+
+private:
+    void prune_expired_v4(int64_t now_sec) {
+        for (auto it = added_v4_.begin(); it != added_v4_.end(); ) {
             if (now_sec - it->second >= kNftAddCooldownSec) {
-                it = added_at_.erase(it);
+                it = added_v4_.erase(it);
             } else {
                 ++it;
             }
         }
     }
 
-private:
-    std::unordered_map<uint32_t, int64_t> added_at_;
+    void prune_expired_v6(int64_t now_sec) {
+        for (auto it = added_v6_.begin(); it != added_v6_.end(); ) {
+            if (now_sec - it->second >= kNftAddCooldownSec) {
+                it = added_v6_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    std::unordered_map<uint32_t, int64_t> added_v4_;
+    std::unordered_map<Ipv6AddrKey, int64_t, Ipv6AddrKeyHash> added_v6_;
 };
 
 struct AppContext {
@@ -241,6 +181,8 @@ bool parse_args(int argc, char* argv[], Config& cfg) {
             return false;
         } else if (arg == "-v" || arg == "--verbose") {
             cfg.verbose = true;
+        } else if (arg == "--drop-matched") {
+            cfg.drop_matched = true;
         } else if (arg == "--hostlist" || arg.rfind("--hostlist=", 0) == 0) {
             std::string_view val;
             if (!take_val(val)) return false;
@@ -264,7 +206,7 @@ bool parse_args(int argc, char* argv[], Config& cfg) {
 
 void print_usage(const char* prog) {
     std::cerr << "Usage: " << prog
-              << " --hostlist <file> [--queue <num>] [--mark <hex/dec>] [--verbose]\n";
+              << " --hostlist <file> [--queue <num>] [--mark <hex/dec>] [--drop-matched] [--verbose]\n";
 }
 
 std::string_view extract_host_from_buf(const std::vector<uint8_t>& assembled) {
@@ -340,6 +282,7 @@ int packet_cb(struct nfq_q_handle* qh, struct nfgenmsg*, struct nfq_data* nfa, v
                 ? ctx->matcher->match(host, *ctx->scratch)
                 : ctx->matcher->match(host);
             ctx->assembler4->erase(key);
+
             if (ctx->cfg->verbose) {
                 char dst_str[INET_ADDRSTRLEN] = {0};
                 struct in_addr addr4 {};
@@ -350,6 +293,7 @@ int packet_cb(struct nfq_q_handle* qh, struct nfgenmsg*, struct nfq_data* nfa, v
                           << " matched=" << (matched ? "yes" : "no") << "\n";
                 std::cout.flush();
             }
+
             if (matched) {
                 if (ctx->nft_set) {
                     ctx->nft_set->add_ipv4(iph->daddr, now, ctx->cfg->verbose);
@@ -361,11 +305,16 @@ int packet_cb(struct nfq_q_handle* qh, struct nfgenmsg*, struct nfq_data* nfa, v
                     inet_ntop(AF_INET, &addr4, dst_str, sizeof(dst_str));
                     std::cout << "[MATCH] v4 dst=" << dst_str
                               << " host=" << host
+                              << (ctx->cfg->drop_matched ? " action=DROP" : " action=ACCEPT")
                               << " mark=0x" << std::hex << ctx->cfg->tunnel_mark << std::dec << "\n";
                     std::cout.flush();
                 }
+                if (ctx->cfg->drop_matched) {
+                    return nfq_set_verdict(qh, id, NF_DROP, 0, nullptr);
+                }
                 return nfq_set_verdict2(qh, id, NF_ACCEPT, ctx->cfg->tunnel_mark, 0, nullptr);
             }
+
             return nfq_set_verdict(qh, id, NF_ACCEPT, 0, nullptr);
         }
 
@@ -423,17 +372,35 @@ int packet_cb(struct nfq_q_handle* qh, struct nfgenmsg*, struct nfq_data* nfa, v
                 ? ctx->matcher->match(host, *ctx->scratch)
                 : ctx->matcher->match(host);
             ctx->assembler6->erase(key6);
+
+            if (ctx->cfg->verbose) {
+                char dst_str[INET6_ADDRSTRLEN] = {0};
+                inet_ntop(AF_INET6, &ip6->ip6_dst, dst_str, sizeof(dst_str));
+                std::cout << "[HOST] v6 dst=" << dst_str
+                          << " host=" << host
+                          << " matched=" << (matched ? "yes" : "no") << "\n";
+                std::cout.flush();
+            }
+
             if (matched) {
+                if (ctx->nft_set) {
+                    ctx->nft_set->add_ipv6(ip6->ip6_dst.s6_addr, now, ctx->cfg->verbose);
+                }
                 if (ctx->cfg->verbose) {
                     char dst_str[INET6_ADDRSTRLEN] = {0};
                     inet_ntop(AF_INET6, &ip6->ip6_dst, dst_str, sizeof(dst_str));
                     std::cout << "[MATCH] v6 dst=" << dst_str
                               << " host=" << host
+                              << (ctx->cfg->drop_matched ? " action=DROP" : " action=ACCEPT")
                               << " mark=0x" << std::hex << ctx->cfg->tunnel_mark << std::dec << "\n";
                     std::cout.flush();
                 }
+                if (ctx->cfg->drop_matched) {
+                    return nfq_set_verdict(qh, id, NF_DROP, 0, nullptr);
+                }
                 return nfq_set_verdict2(qh, id, NF_ACCEPT, ctx->cfg->tunnel_mark, 0, nullptr);
             }
+
             return nfq_set_verdict(qh, id, NF_ACCEPT, 0, nullptr);
         }
 
@@ -468,7 +435,8 @@ int main(int argc, char* argv[]) {
     if (cfg.verbose) {
         std::cout << "Loaded " << matcher.size() << " domains from " << cfg.hostlist_path
                   << ", queue=" << cfg.queue_num
-                  << ", mark=0x" << std::hex << cfg.tunnel_mark << std::dec << "\n";
+                  << ", mark=0x" << std::hex << cfg.tunnel_mark << std::dec
+                  << ", drop_matched=" << (cfg.drop_matched ? "yes" : "no") << "\n";
         std::cout.flush();
     }
 

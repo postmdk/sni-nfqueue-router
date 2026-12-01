@@ -24,7 +24,6 @@ void FlowAssembler::evict_if_needed(int64_t now_sec) {
         return;
     }
 
-    // Удаляем самый старый по last_seen поток при переполнении таблицы
     auto oldest = flows_.begin();
     for (auto it = flows_.begin(); it != flows_.end(); ++it) {
         if (it->second.last_seen < oldest->second.last_seen) {
@@ -50,9 +49,9 @@ const std::vector<uint8_t>& FlowAssembler::push_segment(const FlowKey& key,
         entry.has_base_seq = true;
         entry.base_seq = seq;
         entry.last_seen = now_sec;
-        entry.buf.reserve(std::min<std::size_t>(len, max_buffer_bytes_));
 
         const std::size_t copy_len = std::min(len, max_buffer_bytes_);
+        entry.buf.reserve(copy_len);
         entry.buf.insert(entry.buf.end(), data, data + copy_len);
 
         auto [inserted, _] = flows_.emplace(key, std::move(entry));
@@ -69,18 +68,18 @@ const std::vector<uint8_t>& FlowAssembler::push_segment(const FlowKey& key,
 
     const int32_t offset = seq_diff(seq, entry.base_seq);
     if (offset < 0) {
-        // Сегмент левее базового seq (например, ретрансмит до начала буфера)
-        const std::size_t skip = static_cast<std::size_t>(-offset);
-        if (skip >= len) {
+        const std::size_t dist = static_cast<std::size_t>(-static_cast<int64_t>(offset));
+        if (dist >= max_buffer_bytes_) {
             return entry.buf;
         }
-        data += skip;
-        len -= skip;
-        if (entry.buf.size() < max_buffer_bytes_) {
-            const std::size_t avail = max_buffer_bytes_ - entry.buf.size();
-            const std::size_t copy_len = std::min(len, avail);
-            entry.buf.insert(entry.buf.begin(), data, data + copy_len);
+
+        const std::size_t prepend_len = std::min(len, dist);
+        entry.buf.insert(entry.buf.begin(), data, data + prepend_len);
+        if (entry.buf.size() > max_buffer_bytes_) {
+            entry.buf.resize(max_buffer_bytes_);
         }
+        entry.base_seq = static_cast<uint32_t>(static_cast<int64_t>(entry.base_seq) -
+                                                static_cast<int64_t>(prepend_len));
         return entry.buf;
     }
 

@@ -39,8 +39,6 @@ public:
                            std::size_t max_flows        = kDefaultMaxFlows,
                            int64_t     ttl_seconds      = kDefaultTtlSeconds);
 
-    // Добавляет сегмент потока и возвращает текущее склеенное начало потока.
-    // Если поток уже помечен как завершённый/решённый (erase/mark_done), возвращает пустой span.
     const std::vector<uint8_t>& push_segment(const FlowKey& key,
                                              uint32_t seq,
                                              const uint8_t* data,
@@ -50,6 +48,7 @@ public:
     void erase(const FlowKey& key);
     void prune_expired(int64_t now_sec);
     std::size_t size() const noexcept;
+    std::size_t max_buffer_bytes() const noexcept { return max_buffer_bytes_; }
 
 private:
     struct FlowEntry {
