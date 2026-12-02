@@ -15,6 +15,7 @@
 #include <netinet/ip.h>
 #include <netinet/ip6.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <string>
 #include <string_view>
 #include <sys/socket.h>
@@ -37,16 +38,13 @@ constexpr uint32_t    kDefaultTunnelMark = 0x10;
 constexpr uint16_t    kDefaultQueueNum   = 200;
 constexpr std::size_t kNfqCopyBufSize    = 65535;
 constexpr int         kNfqRecvBufSize    = 131072;
+constexpr int         kPollTimeoutMs     = 250;
 constexpr const char* kNftBinPath        = "/usr/sbin/nft";
 
 volatile std::sig_atomic_t g_running = 1;
-int g_nfq_fd = -1;
 
 void handle_signal(int) {
     g_running = 0;
-    if (g_nfq_fd >= 0) {
-        shutdown(g_nfq_fd, SHUT_RDWR);
-    }
 }
 
 int64_t monotonic_sec() {
@@ -527,8 +525,12 @@ int main(int argc, char* argv[]) {
                cfg.tunnel_mark, cfg.drop_matched ? "yes" : "no");
     }
 
-    std::signal(SIGINT, handle_signal);
-    std::signal(SIGTERM, handle_signal);
+    struct sigaction sa {};
+    sa.sa_handler = handle_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    sigaction(SIGINT, &sa, nullptr);
+    sigaction(SIGTERM, &sa, nullptr);
 
     struct nfq_handle* h = nfq_open();
     if (!h) {
@@ -584,29 +586,44 @@ int main(int argc, char* argv[]) {
     }
 
     const int fd = nfq_fd(h);
-    g_nfq_fd = fd;
     nfnl_rcvbufsiz(nfq_nfnlh(h), kNfqRecvBufSize);
 
     int64_t last_prune = monotonic_sec();
     std::vector<char> buf(kNfqRecvBufSize);
 
     while (g_running) {
-        const ssize_t rv = recv(fd, buf.data(), buf.size(), 0);
+        struct pollfd pfd {};
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+
+        const int prc = poll(&pfd, 1, kPollTimeoutMs);
         if (!g_running) {
             break;
         }
-        if (rv < 0) {
-            if (errno == EINTR || errno == ENOBUFS) {
-                if (errno == ENOBUFS) {
-                    syslog(LOG_WARNING, "recv() warning: ENOBUFS (dropped netlink messages)");
-                }
+        if (prc < 0) {
+            if (errno == EINTR) {
                 continue;
             }
-            syslog(LOG_ERR, "recv() error: %s", std::strerror(errno));
+            syslog(LOG_ERR, "poll() error: %s", std::strerror(errno));
             break;
         }
-        if (rv > 0) {
-            nfq_handle_packet(h, buf.data(), static_cast<int>(rv));
+        if (prc > 0 && (pfd.revents & POLLIN)) {
+            const ssize_t rv = recv(fd, buf.data(), buf.size(), 0);
+            if (!g_running) {
+                break;
+            }
+            if (rv < 0) {
+                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS) {
+                    if (errno == ENOBUFS) {
+                        syslog(LOG_WARNING, "recv() warning: ENOBUFS (dropped netlink messages)");
+                    }
+                } else {
+                    syslog(LOG_ERR, "recv() error: %s", std::strerror(errno));
+                    break;
+                }
+            } else if (rv > 0) {
+                nfq_handle_packet(h, buf.data(), static_cast<int>(rv));
+            }
         }
 
         const int64_t now = monotonic_sec();
@@ -617,7 +634,6 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    g_nfq_fd = -1;
     nfq_destroy_queue(qh);
     nfq_close(h);
     nft_set.stop();
