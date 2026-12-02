@@ -5,19 +5,22 @@
 
 #include <arpa/inet.h>
 #include <cerrno>
+#include <condition_variable>
 #include <csignal>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <iostream>
+#include <mutex>
 #include <netinet/ip.h>
 #include <netinet/ip6.h>
 #include <netinet/tcp.h>
 #include <string>
 #include <string_view>
 #include <sys/socket.h>
-#include <unordered_map>
+#include <thread>
+#include <unordered_set>
 #include <vector>
 
 extern "C" {
@@ -31,7 +34,6 @@ constexpr uint32_t    kDefaultTunnelMark = 0x10;
 constexpr uint16_t    kDefaultQueueNum   = 200;
 constexpr std::size_t kNfqCopyBufSize    = 65535;
 constexpr int         kNfqRecvBufSize    = 131072;
-constexpr int64_t     kNftAddCooldownSec = 300;
 
 volatile std::sig_atomic_t g_running = 1;
 int g_nfq_fd = -1;
@@ -61,95 +63,132 @@ struct Config {
 
 class NftSetUpdater {
 public:
-    bool add_ipv4(uint32_t net_order_ip, int64_t now_sec, bool verbose) {
-        prune_expired_v4(now_sec);
+    explicit NftSetUpdater(bool verbose) : verbose_(verbose) {
+        worker_ = std::thread(&NftSetUpdater::worker_loop, this);
+    }
 
-        auto it = added_v4_.find(net_order_ip);
-        if (it != added_v4_.end() && (now_sec - it->second) < kNftAddCooldownSec) {
-            return true;
-        }
+    ~NftSetUpdater() {
+        stop();
+    }
 
+    NftSetUpdater(const NftSetUpdater&) = delete;
+    NftSetUpdater& operator=(const NftSetUpdater&) = delete;
+
+    void enqueue_ipv4(uint32_t net_order_ip) {
         char ip_str[INET_ADDRSTRLEN] = {0};
         struct in_addr addr {};
         addr.s_addr = net_order_ip;
         if (inet_ntop(AF_INET, &addr, ip_str, sizeof(ip_str)) == nullptr) {
-            return false;
+            return;
         }
-
-        const std::string cmd =
-            "nft add element inet sni_router tunnel_ips { " + std::string(ip_str) + " } >/dev/null 2>&1";
-        const int rc = std::system(cmd.c_str());
-        if (rc == 0) {
-            added_v4_[net_order_ip] = now_sec;
-            return true;
-        }
-
-        if (verbose) {
-            std::cerr << "[WARN] failed to add " << ip_str << " to tunnel_ips (rc=" << rc << ")\n";
-            std::cerr.flush();
-        }
-        return false;
+        enqueue_entry(false, std::string(ip_str));
     }
 
-    bool add_ipv6(const uint8_t raw_ip[16], int64_t now_sec, bool verbose) {
-        prune_expired_v6(now_sec);
-
-        Ipv6AddrKey key{};
-        std::memcpy(key.bytes, raw_ip, sizeof(key.bytes));
-
-        auto it = added_v6_.find(key);
-        if (it != added_v6_.end() && (now_sec - it->second) < kNftAddCooldownSec) {
-            return true;
-        }
-
+    void enqueue_ipv6(const uint8_t raw_ip[16]) {
         char ip_str[INET6_ADDRSTRLEN] = {0};
-        if (inet_ntop(AF_INET6, key.bytes, ip_str, sizeof(ip_str)) == nullptr) {
-            return false;
+        if (inet_ntop(AF_INET6, raw_ip, ip_str, sizeof(ip_str)) == nullptr) {
+            return;
         }
-
-        const std::string cmd =
-            "nft add element inet sni_router tunnel_ips { " + std::string(ip_str) + " } >/dev/null 2>&1";
-        const int rc = std::system(cmd.c_str());
-        if (rc == 0) {
-            added_v6_[key] = now_sec;
-            return true;
-        }
-
-        if (verbose) {
-            std::cerr << "[WARN] failed to add " << ip_str << " to tunnel_ips (rc=" << rc << ")\n";
-            std::cerr.flush();
-        }
-        return false;
+        enqueue_entry(true, std::string(ip_str));
     }
 
-    void prune_expired(int64_t now_sec) {
-        prune_expired_v4(now_sec);
-        prune_expired_v6(now_sec);
+    void stop() {
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            if (stopped_) {
+                return;
+            }
+            stopped_ = true;
+        }
+        cv_.notify_all();
+        if (worker_.joinable()) {
+            worker_.join();
+        }
     }
 
 private:
-    void prune_expired_v4(int64_t now_sec) {
-        for (auto it = added_v4_.begin(); it != added_v4_.end(); ) {
-            if (now_sec - it->second >= kNftAddCooldownSec) {
-                it = added_v4_.erase(it);
-            } else {
-                ++it;
+    struct PendingItem {
+        bool is_v6 = false;
+        std::string addr;
+    };
+
+    void enqueue_entry(bool is_v6, std::string addr) {
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            if (stopped_) {
+                return;
             }
+            const std::string key = (is_v6 ? "6:" : "4:") + addr;
+            if (!queued_keys_.insert(key).second) {
+                return;
+            }
+            queue_.push_back(PendingItem{is_v6, std::move(addr)});
+        }
+        cv_.notify_one();
+    }
+
+    void apply_batch(const std::vector<PendingItem>& batch) {
+        if (batch.empty()) {
+            return;
+        }
+
+        std::string v4_elems;
+        std::string v6_elems;
+
+        for (const auto& item : batch) {
+            std::string& target = item.is_v6 ? v6_elems : v4_elems;
+            if (!target.empty()) {
+                target += ", ";
+            }
+            target += item.addr;
+        }
+
+        auto run_add = [&](const char* set_name, const std::string& elems) {
+            if (elems.empty()) {
+                return;
+            }
+            const std::string cmd =
+                "nft add element inet sni_router " + std::string(set_name) +
+                " { " + elems + " } >/dev/null 2>&1";
+            const int rc = std::system(cmd.c_str());
+            if (rc != 0 && verbose_) {
+                std::cerr << "[WARN] failed to add to " << set_name
+                          << ": { " << elems << " } (rc=" << rc << ")\n";
+                std::cerr.flush();
+            }
+        };
+
+        run_add("tunnel_ips", v4_elems);
+        run_add("tunnel_ips6", v6_elems);
+    }
+
+    void worker_loop() {
+        std::vector<PendingItem> batch;
+        while (true) {
+            batch.clear();
+            {
+                std::unique_lock<std::mutex> lock(mtx_);
+                cv_.wait(lock, [this] { return stopped_ || !queue_.empty(); });
+                if (stopped_ && queue_.empty()) {
+                    break;
+                }
+                batch.swap(queue_);
+                for (const auto& item : batch) {
+                    const std::string key = (item.is_v6 ? "6:" : "4:") + item.addr;
+                    queued_keys_.erase(key);
+                }
+            }
+            apply_batch(batch);
         }
     }
 
-    void prune_expired_v6(int64_t now_sec) {
-        for (auto it = added_v6_.begin(); it != added_v6_.end(); ) {
-            if (now_sec - it->second >= kNftAddCooldownSec) {
-                it = added_v6_.erase(it);
-            } else {
-                ++it;
-            }
-        }
-    }
-
-    std::unordered_map<uint32_t, int64_t> added_v4_;
-    std::unordered_map<Ipv6AddrKey, int64_t, Ipv6AddrKeyHash> added_v6_;
+    bool verbose_ = false;
+    bool stopped_ = false;
+    std::mutex mtx_;
+    std::condition_variable cv_;
+    std::vector<PendingItem> queue_;
+    std::unordered_set<std::string> queued_keys_;
+    std::thread worker_;
 };
 
 struct AppContext {
@@ -296,7 +335,7 @@ int packet_cb(struct nfq_q_handle* qh, struct nfgenmsg*, struct nfq_data* nfa, v
 
             if (matched) {
                 if (ctx->nft_set) {
-                    ctx->nft_set->add_ipv4(iph->daddr, now, ctx->cfg->verbose);
+                    ctx->nft_set->enqueue_ipv4(iph->daddr);
                 }
                 if (ctx->cfg->verbose) {
                     char dst_str[INET_ADDRSTRLEN] = {0};
@@ -384,7 +423,7 @@ int packet_cb(struct nfq_q_handle* qh, struct nfgenmsg*, struct nfq_data* nfa, v
 
             if (matched) {
                 if (ctx->nft_set) {
-                    ctx->nft_set->add_ipv6(ip6->ip6_dst.s6_addr, now, ctx->cfg->verbose);
+                    ctx->nft_set->enqueue_ipv6(ip6->ip6_dst.s6_addr);
                 }
                 if (ctx->cfg->verbose) {
                     char dst_str[INET6_ADDRSTRLEN] = {0};
@@ -430,7 +469,7 @@ int main(int argc, char* argv[]) {
 
     FlowAssembler assembler4;
     FlowAssembler6 assembler6;
-    NftSetUpdater nft_set;
+    NftSetUpdater nft_set(cfg.verbose);
 
     if (cfg.verbose) {
         std::cout << "Loaded " << matcher.size() << " domains from " << cfg.hostlist_path
@@ -446,18 +485,21 @@ int main(int argc, char* argv[]) {
     struct nfq_handle* h = nfq_open();
     if (!h) {
         std::cerr << "nfq_open() failed\n";
+        nft_set.stop();
         return 1;
     }
 
     if (nfq_unbind_pf(h, AF_INET) < 0) {
         std::cerr << "nfq_unbind_pf(AF_INET) failed\n";
         nfq_close(h);
+        nft_set.stop();
         return 1;
     }
 
     if (nfq_bind_pf(h, AF_INET) < 0) {
         std::cerr << "nfq_bind_pf(AF_INET) failed\n";
         nfq_close(h);
+        nft_set.stop();
         return 1;
     }
 
@@ -476,6 +518,7 @@ int main(int argc, char* argv[]) {
     if (!qh) {
         std::cerr << "nfq_create_queue() failed\n";
         nfq_close(h);
+        nft_set.stop();
         return 1;
     }
 
@@ -483,6 +526,7 @@ int main(int argc, char* argv[]) {
         std::cerr << "nfq_set_mode() failed\n";
         nfq_destroy_queue(qh);
         nfq_close(h);
+        nft_set.stop();
         return 1;
     }
 
@@ -515,7 +559,6 @@ int main(int argc, char* argv[]) {
         if (now - last_prune >= 2) {
             assembler4.prune_expired(now);
             assembler6.prune_expired(now);
-            nft_set.prune_expired(now);
             last_prune = now;
         }
     }
@@ -523,5 +566,6 @@ int main(int argc, char* argv[]) {
     g_nfq_fd = -1;
     nfq_destroy_queue(qh);
     nfq_close(h);
+    nft_set.stop();
     return 0;
 }
