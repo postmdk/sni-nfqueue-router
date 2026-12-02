@@ -543,7 +543,10 @@ int main(int argc, char* argv[]) {
             break;
         }
         if (rv < 0) {
-            if (errno == EINTR) {
+            if (errno == EINTR || errno == ENOBUFS) {
+                if (cfg.verbose && errno == ENOBUFS) {
+                    std::cerr << "recv() warning: ENOBUFS (dropped netlink messages)\n";
+                }
                 continue;
             }
             if (cfg.verbose) {
