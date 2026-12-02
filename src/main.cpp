@@ -19,6 +19,7 @@
 #include <string>
 #include <string_view>
 #include <sys/socket.h>
+#include <syslog.h>
 #include <thread>
 #include <unordered_set>
 #include <vector>
@@ -112,17 +113,21 @@ private:
         std::string addr;
     };
 
+    static std::string make_key(const PendingItem& item) {
+        return (item.is_v6 ? "6:" : "4:") + item.addr;
+    }
+
     void enqueue_entry(bool is_v6, std::string addr) {
         {
             std::lock_guard<std::mutex> lock(mtx_);
             if (stopped_) {
                 return;
             }
-            const std::string key = (is_v6 ? "6:" : "4:") + addr;
-            if (!queued_keys_.insert(key).second) {
+            PendingItem item{is_v6, std::move(addr)};
+            if (!queued_keys_.insert(make_key(item)).second) {
                 return;
             }
-            queue_.push_back(PendingItem{is_v6, std::move(addr)});
+            queue_.push_back(std::move(item));
         }
         cv_.notify_one();
     }
@@ -151,10 +156,14 @@ private:
                 "nft add element inet sni_router " + std::string(set_name) +
                 " { " + elems + " } >/dev/null 2>&1";
             const int rc = std::system(cmd.c_str());
-            if (rc != 0 && verbose_) {
-                std::cerr << "[WARN] failed to add to " << set_name
-                          << ": { " << elems << " } (rc=" << rc << ")\n";
-                std::cerr.flush();
+            if (rc != 0) {
+                syslog(LOG_WARNING, "failed to add to %s: { %s } (rc=%d)",
+                       set_name, elems.c_str(), rc);
+                if (verbose_) {
+                    std::cerr << "[WARN] failed to add to " << set_name
+                              << ": { " << elems << " } (rc=" << rc << ")\n"
+                              << std::flush;
+                }
             }
         };
 
@@ -173,12 +182,16 @@ private:
                     break;
                 }
                 batch.swap(queue_);
+            }
+
+            apply_batch(batch);
+
+            {
+                std::lock_guard<std::mutex> lock(mtx_);
                 for (const auto& item : batch) {
-                    const std::string key = (item.is_v6 ? "6:" : "4:") + item.addr;
-                    queued_keys_.erase(key);
+                    queued_keys_.erase(make_key(item));
                 }
             }
-            apply_batch(batch);
         }
     }
 
@@ -245,7 +258,8 @@ bool parse_args(int argc, char* argv[], Config& cfg) {
 
 void print_usage(const char* prog) {
     std::cerr << "Usage: " << prog
-              << " --hostlist <file> [--queue <num>] [--mark <hex/dec>] [--drop-matched] [--verbose]\n";
+              << " --hostlist <file> [--queue <num>] [--mark <hex/dec>] [--drop-matched] [--verbose]\n"
+              << std::flush;
 }
 
 std::string_view extract_host_from_buf(const std::vector<uint8_t>& assembled) {
@@ -327,10 +341,13 @@ int packet_cb(struct nfq_q_handle* qh, struct nfgenmsg*, struct nfq_data* nfa, v
                 struct in_addr addr4 {};
                 addr4.s_addr = iph->daddr;
                 inet_ntop(AF_INET, &addr4, dst_str, sizeof(dst_str));
+                const int hlen = static_cast<int>(host.size());
+                syslog(LOG_INFO, "[HOST] v4 dst=%s host=%.*s matched=%s",
+                       dst_str, hlen, host.data(), matched ? "yes" : "no");
                 std::cout << "[HOST] v4 dst=" << dst_str
                           << " host=" << host
-                          << " matched=" << (matched ? "yes" : "no") << "\n";
-                std::cout.flush();
+                          << " matched=" << (matched ? "yes" : "no") << "\n"
+                          << std::flush;
             }
 
             if (matched) {
@@ -342,11 +359,16 @@ int packet_cb(struct nfq_q_handle* qh, struct nfgenmsg*, struct nfq_data* nfa, v
                     struct in_addr addr4 {};
                     addr4.s_addr = iph->daddr;
                     inet_ntop(AF_INET, &addr4, dst_str, sizeof(dst_str));
+                    const int hlen = static_cast<int>(host.size());
+                    syslog(LOG_INFO, "[MATCH] v4 dst=%s host=%.*s action=%s mark=0x%x",
+                           dst_str, hlen, host.data(),
+                           ctx->cfg->drop_matched ? "DROP" : "ACCEPT",
+                           ctx->cfg->tunnel_mark);
                     std::cout << "[MATCH] v4 dst=" << dst_str
                               << " host=" << host
                               << (ctx->cfg->drop_matched ? " action=DROP" : " action=ACCEPT")
-                              << " mark=0x" << std::hex << ctx->cfg->tunnel_mark << std::dec << "\n";
-                    std::cout.flush();
+                              << " mark=0x" << std::hex << ctx->cfg->tunnel_mark << std::dec << "\n"
+                              << std::flush;
                 }
                 if (ctx->cfg->drop_matched) {
                     return nfq_set_verdict(qh, id, NF_DROP, 0, nullptr);
@@ -357,7 +379,7 @@ int packet_cb(struct nfq_q_handle* qh, struct nfgenmsg*, struct nfq_data* nfa, v
             return nfq_set_verdict(qh, id, NF_ACCEPT, 0, nullptr);
         }
 
-        if (assembled.size() >= FlowAssembler::kDefaultMaxBufferBytes) {
+        if (assembled.size() >= ctx->assembler4->max_buffer_bytes()) {
             ctx->assembler4->erase(key);
         }
         return nfq_set_verdict(qh, id, NF_ACCEPT, 0, nullptr);
@@ -415,10 +437,13 @@ int packet_cb(struct nfq_q_handle* qh, struct nfgenmsg*, struct nfq_data* nfa, v
             if (ctx->cfg->verbose) {
                 char dst_str[INET6_ADDRSTRLEN] = {0};
                 inet_ntop(AF_INET6, &ip6->ip6_dst, dst_str, sizeof(dst_str));
+                const int hlen = static_cast<int>(host.size());
+                syslog(LOG_INFO, "[HOST] v6 dst=%s host=%.*s matched=%s",
+                       dst_str, hlen, host.data(), matched ? "yes" : "no");
                 std::cout << "[HOST] v6 dst=" << dst_str
                           << " host=" << host
-                          << " matched=" << (matched ? "yes" : "no") << "\n";
-                std::cout.flush();
+                          << " matched=" << (matched ? "yes" : "no") << "\n"
+                          << std::flush;
             }
 
             if (matched) {
@@ -428,11 +453,16 @@ int packet_cb(struct nfq_q_handle* qh, struct nfgenmsg*, struct nfq_data* nfa, v
                 if (ctx->cfg->verbose) {
                     char dst_str[INET6_ADDRSTRLEN] = {0};
                     inet_ntop(AF_INET6, &ip6->ip6_dst, dst_str, sizeof(dst_str));
+                    const int hlen = static_cast<int>(host.size());
+                    syslog(LOG_INFO, "[MATCH] v6 dst=%s host=%.*s action=%s mark=0x%x",
+                           dst_str, hlen, host.data(),
+                           ctx->cfg->drop_matched ? "DROP" : "ACCEPT",
+                           ctx->cfg->tunnel_mark);
                     std::cout << "[MATCH] v6 dst=" << dst_str
                               << " host=" << host
                               << (ctx->cfg->drop_matched ? " action=DROP" : " action=ACCEPT")
-                              << " mark=0x" << std::hex << ctx->cfg->tunnel_mark << std::dec << "\n";
-                    std::cout.flush();
+                              << " mark=0x" << std::hex << ctx->cfg->tunnel_mark << std::dec << "\n"
+                              << std::flush;
                 }
                 if (ctx->cfg->drop_matched) {
                     return nfq_set_verdict(qh, id, NF_DROP, 0, nullptr);
@@ -443,7 +473,7 @@ int packet_cb(struct nfq_q_handle* qh, struct nfgenmsg*, struct nfq_data* nfa, v
             return nfq_set_verdict(qh, id, NF_ACCEPT, 0, nullptr);
         }
 
-        if (assembled.size() >= FlowAssembler6::kDefaultMaxBufferBytes) {
+        if (assembled.size() >= ctx->assembler6->max_buffer_bytes()) {
             ctx->assembler6->erase(key6);
         }
         return nfq_set_verdict(qh, id, NF_ACCEPT, 0, nullptr);
@@ -461,9 +491,13 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    openlog("sni_router", LOG_PID | LOG_NDELAY, LOG_DAEMON);
+
     DomainMatcher matcher;
     if (!matcher.load(cfg.hostlist_path)) {
-        std::cerr << "Failed to load hostlist: " << cfg.hostlist_path << "\n";
+        syslog(LOG_ERR, "Failed to load hostlist: %s", cfg.hostlist_path.c_str());
+        std::cerr << "Failed to load hostlist: " << cfg.hostlist_path << "\n" << std::flush;
+        closelog();
         return 1;
     }
 
@@ -472,11 +506,14 @@ int main(int argc, char* argv[]) {
     NftSetUpdater nft_set(cfg.verbose);
 
     if (cfg.verbose) {
+        syslog(LOG_INFO, "Loaded %zu domains from %s, queue=%u, mark=0x%x, drop_matched=%s",
+               matcher.size(), cfg.hostlist_path.c_str(), cfg.queue_num,
+               cfg.tunnel_mark, cfg.drop_matched ? "yes" : "no");
         std::cout << "Loaded " << matcher.size() << " domains from " << cfg.hostlist_path
                   << ", queue=" << cfg.queue_num
                   << ", mark=0x" << std::hex << cfg.tunnel_mark << std::dec
-                  << ", drop_matched=" << (cfg.drop_matched ? "yes" : "no") << "\n";
-        std::cout.flush();
+                  << ", drop_matched=" << (cfg.drop_matched ? "yes" : "no") << "\n"
+                  << std::flush;
     }
 
     std::signal(SIGINT, handle_signal);
@@ -484,30 +521,42 @@ int main(int argc, char* argv[]) {
 
     struct nfq_handle* h = nfq_open();
     if (!h) {
-        std::cerr << "nfq_open() failed\n";
+        syslog(LOG_ERR, "nfq_open() failed");
+        std::cerr << "nfq_open() failed\n" << std::flush;
         nft_set.stop();
+        closelog();
         return 1;
     }
 
     if (nfq_unbind_pf(h, AF_INET) < 0) {
-        std::cerr << "nfq_unbind_pf(AF_INET) failed\n";
+        syslog(LOG_ERR, "nfq_unbind_pf(AF_INET) failed");
+        std::cerr << "nfq_unbind_pf(AF_INET) failed\n" << std::flush;
         nfq_close(h);
         nft_set.stop();
+        closelog();
         return 1;
     }
 
     if (nfq_bind_pf(h, AF_INET) < 0) {
-        std::cerr << "nfq_bind_pf(AF_INET) failed\n";
+        syslog(LOG_ERR, "nfq_bind_pf(AF_INET) failed");
+        std::cerr << "nfq_bind_pf(AF_INET) failed\n" << std::flush;
         nfq_close(h);
         nft_set.stop();
+        closelog();
         return 1;
     }
 
-    if (nfq_unbind_pf(h, AF_INET6) < 0 && cfg.verbose) {
-        std::cerr << "Warning: nfq_unbind_pf(AF_INET6) failed\n";
+    if (nfq_unbind_pf(h, AF_INET6) < 0) {
+        syslog(LOG_WARNING, "nfq_unbind_pf(AF_INET6) failed");
+        if (cfg.verbose) {
+            std::cerr << "Warning: nfq_unbind_pf(AF_INET6) failed\n" << std::flush;
+        }
     }
-    if (nfq_bind_pf(h, AF_INET6) < 0 && cfg.verbose) {
-        std::cerr << "Warning: nfq_bind_pf(AF_INET6) failed\n";
+    if (nfq_bind_pf(h, AF_INET6) < 0) {
+        syslog(LOG_WARNING, "nfq_bind_pf(AF_INET6) failed");
+        if (cfg.verbose) {
+            std::cerr << "Warning: nfq_bind_pf(AF_INET6) failed\n" << std::flush;
+        }
     }
 
     std::string norm_scratch;
@@ -516,17 +565,21 @@ int main(int argc, char* argv[]) {
 
     struct nfq_q_handle* qh = nfq_create_queue(h, cfg.queue_num, &packet_cb, &ctx);
     if (!qh) {
-        std::cerr << "nfq_create_queue() failed\n";
+        syslog(LOG_ERR, "nfq_create_queue() failed");
+        std::cerr << "nfq_create_queue() failed\n" << std::flush;
         nfq_close(h);
         nft_set.stop();
+        closelog();
         return 1;
     }
 
     if (nfq_set_mode(qh, NFQNL_COPY_PACKET, kNfqCopyBufSize) < 0) {
-        std::cerr << "nfq_set_mode() failed\n";
+        syslog(LOG_ERR, "nfq_set_mode() failed");
+        std::cerr << "nfq_set_mode() failed\n" << std::flush;
         nfq_destroy_queue(qh);
         nfq_close(h);
         nft_set.stop();
+        closelog();
         return 1;
     }
 
@@ -544,13 +597,19 @@ int main(int argc, char* argv[]) {
         }
         if (rv < 0) {
             if (errno == EINTR || errno == ENOBUFS) {
-                if (cfg.verbose && errno == ENOBUFS) {
-                    std::cerr << "recv() warning: ENOBUFS (dropped netlink messages)\n";
+                if (errno == ENOBUFS) {
+                    syslog(LOG_WARNING, "recv() warning: ENOBUFS (dropped netlink messages)");
+                    if (cfg.verbose) {
+                        std::cerr << "recv() warning: ENOBUFS (dropped netlink messages)\n"
+                                  << std::flush;
+                    }
                 }
                 continue;
             }
+            syslog(LOG_ERR, "recv() error: %s", std::strerror(errno));
             if (cfg.verbose) {
-                std::cerr << "recv() error: " << std::strerror(errno) << "\n";
+                std::cerr << "recv() error: " << std::strerror(errno) << "\n"
+                          << std::flush;
             }
             break;
         }
@@ -570,5 +629,6 @@ int main(int argc, char* argv[]) {
     nfq_destroy_queue(qh);
     nfq_close(h);
     nft_set.stop();
+    closelog();
     return 0;
 }
