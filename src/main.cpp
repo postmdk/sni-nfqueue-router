@@ -364,17 +364,16 @@ int packet_cb(struct nfq_q_handle* qh, struct nfgenmsg*, struct nfq_data* nfa, v
 
         const std::string_view host = extract_host_from_buf(assembled);
         if (!host.empty()) {
+            const std::string host_str(host);
             const bool matched = ctx->scratch
-                ? ctx->matcher->match(host, *ctx->scratch)
-                : ctx->matcher->match(host);
-            ctx->assembler4->erase(key);
+                ? ctx->matcher->match(host_str, *ctx->scratch)
+                : ctx->matcher->match(host_str);
 
             if (ctx->cfg->verbose) {
                 char dst_str[INET_ADDRSTRLEN] = {0};
                 struct in_addr addr4 {};
                 addr4.s_addr = iph->daddr;
                 inet_ntop(AF_INET, &addr4, dst_str, sizeof(dst_str));
-                const std::string host_str(host);
                 syslog(LOG_INFO, "[HOST] v4 dst=%s host=%s matched=%s",
                        dst_str, host_str.c_str(), matched ? "yes" : "no");
             }
@@ -388,18 +387,19 @@ int packet_cb(struct nfq_q_handle* qh, struct nfgenmsg*, struct nfq_data* nfa, v
                     struct in_addr addr4 {};
                     addr4.s_addr = iph->daddr;
                     inet_ntop(AF_INET, &addr4, dst_str, sizeof(dst_str));
-                    const std::string host_str(host);
                     syslog(LOG_INFO, "[MATCH] v4 dst=%s host=%s action=%s mark=0x%x",
                            dst_str, host_str.c_str(),
                            ctx->cfg->drop_matched ? "DROP" : "ACCEPT",
                            ctx->cfg->tunnel_mark);
                 }
+                ctx->assembler4->erase(key);
                 if (ctx->cfg->drop_matched) {
                     return nfq_set_verdict(qh, id, NF_DROP, 0, nullptr);
                 }
                 return nfq_set_verdict2(qh, id, NF_ACCEPT, ctx->cfg->tunnel_mark, 0, nullptr);
             }
 
+            ctx->assembler4->erase(key);
             return nfq_set_verdict(qh, id, NF_ACCEPT, 0, nullptr);
         }
 
@@ -453,15 +453,14 @@ int packet_cb(struct nfq_q_handle* qh, struct nfgenmsg*, struct nfq_data* nfa, v
 
         const std::string_view host = extract_host_from_buf(assembled);
         if (!host.empty()) {
+            const std::string host_str(host);
             const bool matched = ctx->scratch
-                ? ctx->matcher->match(host, *ctx->scratch)
-                : ctx->matcher->match(host);
-            ctx->assembler6->erase(key6);
+                ? ctx->matcher->match(host_str, *ctx->scratch)
+                : ctx->matcher->match(host_str);
 
             if (ctx->cfg->verbose) {
                 char dst_str[INET6_ADDRSTRLEN] = {0};
                 inet_ntop(AF_INET6, &ip6->ip6_dst, dst_str, sizeof(dst_str));
-                const std::string host_str(host);
                 syslog(LOG_INFO, "[HOST] v6 dst=%s host=%s matched=%s",
                        dst_str, host_str.c_str(), matched ? "yes" : "no");
             }
@@ -473,18 +472,19 @@ int packet_cb(struct nfq_q_handle* qh, struct nfgenmsg*, struct nfq_data* nfa, v
                 if (ctx->cfg->verbose) {
                     char dst_str[INET6_ADDRSTRLEN] = {0};
                     inet_ntop(AF_INET6, &ip6->ip6_dst, dst_str, sizeof(dst_str));
-                    const std::string host_str(host);
                     syslog(LOG_INFO, "[MATCH] v6 dst=%s host=%s action=%s mark=0x%x",
                            dst_str, host_str.c_str(),
                            ctx->cfg->drop_matched ? "DROP" : "ACCEPT",
                            ctx->cfg->tunnel_mark);
                 }
+                ctx->assembler6->erase(key6);
                 if (ctx->cfg->drop_matched) {
                     return nfq_set_verdict(qh, id, NF_DROP, 0, nullptr);
                 }
                 return nfq_set_verdict2(qh, id, NF_ACCEPT, ctx->cfg->tunnel_mark, 0, nullptr);
             }
 
+            ctx->assembler6->erase(key6);
             return nfq_set_verdict(qh, id, NF_ACCEPT, 0, nullptr);
         }
 
