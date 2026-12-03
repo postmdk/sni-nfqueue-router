@@ -1,4 +1,4 @@
-CXX      ?= g++
+CXX        ?= g++
 PKG_CONFIG ?= pkg-config
 
 NFQ_CFLAGS := $(shell $(PKG_CONFIG) --cflags libnetfilter_queue 2>/dev/null)
@@ -13,7 +13,7 @@ LDFLAGS  ?=
 LDLIBS   += $(NFQ_LIBS)
 
 TARGET   := sni_router
-SRCS     := src/main.cpp src/domain_matcher.cpp src/flow_assembler.cpp src/l7_parser.cpp
+SRCS     := src/main.cpp src/domain_matcher.cpp src/flow_assembler.cpp src/flow_assembler6.cpp src/l7_parser.cpp
 OBJS     := $(SRCS:.cpp=.o)
 DEPS     := $(OBJS:.o=.d)
 
